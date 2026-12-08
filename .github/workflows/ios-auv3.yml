@@ -1,0 +1,118 @@
+name: Build iPadOS AUv3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    timeout-minutes: 120
+    env:
+      REPO_NAME: ${{ github.event.repository.name }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 0
+
+      - name: Fetch submodules (forced HTTPS, with retries)
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/" --add
+          git submodule sync --recursive
+          for i in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && break
+            echo "Submodule fetch failed (attempt $i), retrying..."
+            sleep 10
+          done
+          git submodule status --recursive
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Configure for iOS
+        run: |
+          cmake -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZL_HWY_STATIC_TARGET=NEON \
+            -DZL_JUCE_FORMATS="AUv3;Standalone" \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="" \
+            .
+
+      - name: Build
+        run: |
+          cmake --build build-ios --config Release -- \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            -quiet
+
+      - name: Package unsigned IPA
+        run: |
+          echo "All .app bundles found:"
+          find build-ios -name "*.app" -type d -not -path "*/CMakeFiles/*" -not -path "*/PlugIns/*"
+          APP=""
+          while IFS= read -r CAND; do
+            if ls "$CAND"/PlugIns/*.appex >/dev/null 2>&1; then APP="$CAND"; break; fi
+          done < <(find build-ios -path "*_artefacts*" -name "*.app" -type d -not -path "*/CMakeFiles/*" -not -path "*/PlugIns/*")
+          if [ -z "$APP" ]; then echo "No app containing an AUv3 extension was found"; exit 1; fi
+          echo "Using app: $APP"
+          # Give each plugin its own bundle ID so they don't replace each other
+          SLUG=$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
+          APP_ID="com.zlaudio.ipad.$SLUG"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP/Info.plist"
+          for EXT in "$APP"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID.auv3" "$EXT/Info.plist"
+          done
+          echo "Bundle IDs set to $APP_ID and $APP_ID.auv3"
+          echo "AUv3 extension(s):"; ls "$APP/PlugIns"
+          for PL in "$APP/Info.plist" "$APP"/PlugIns/*.appex/Info.plist; do
+            echo "== $PL"
+            for KEY in CFBundleIdentifier CFBundleExecutable CFBundleShortVersionString CFBundleVersion CFBundleName; do
+              VAL=$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$PL" 2>/dev/null || true)
+              echo "$KEY = $VAL"
+              if [ -z "$VAL" ] || [[ "$VAL" == *'$('* ]]; then echo "ERROR: $KEY missing or unresolved"; exit 1; fi
+            done
+          done
+          EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          test -f "$APP/$EXE" || { echo "ERROR: app executable missing"; exit 1; }
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}.ipa Payload)
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}
+          path: ${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}.ipa
+
+      - name: Publish IPA as a release (direct .ipa download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ios-build-${{ github.run_number }}" \
+            "${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}.ipa" \
+            --repo "${{ github.repository }}" \
+            --title "${{ github.event.repository.name }} AUv3 for iPad - run ${{ github.run_number }}" \
+            --notes "Unsigned iPadOS AUv3 build. Install with TrollStore, or sign with your certificate in FlareStore." \
+            --prerelease
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-ios/CMakeFiles/CMakeOutput.log
+            build-ios/CMakeFiles/CMakeError.log
+            build-ios/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
